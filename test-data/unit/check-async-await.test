@@ -1092,6 +1092,44 @@ class Launcher(P):
 [builtins fixtures/async_await.pyi]
 [typing fixtures/typing-async.pyi]
 
+[case testAwaitInGeneratorExpressionOutsideCoroutine]
+# flags: --show-error-codes
+from typing import Any, AsyncGenerator, List
+
+seq: Any
+async def foo() -> List[int]: ...
+async def gen() -> AsyncGenerator[int, None]:
+    yield 1
+
+def f() -> None:
+    # An "await" turns a generator expression into an async generator, so it is allowed
+    # even outside a coroutine -- except in the outermost iterable, which is eager.
+    (await foo() for x in seq)
+    (x for x in seq if await foo())
+    (x for y in seq for x in await foo())
+    (x for x in await foo())  # E: "await" outside coroutine ("async def")  [await-not-async]
+    # "async for" in a generator expression is likewise allowed.
+    (x async for x in gen())
+    # List/set/dict comprehensions are eager, so "await" still requires a coroutine there.
+    [await foo() for x in seq]  # E: "await" outside coroutine ("async def")  [await-not-async]
+    {await foo() for x in seq}  # E: "await" outside coroutine ("async def")  [await-not-async]
+    {1: await foo() for x in seq}  # E: "await" outside coroutine ("async def")  [await-not-async]
+    # Nesting: a comprehension deferred by an enclosing generator expression is fine.
+    ([await foo() for x in seq] for _ in seq)
+    [(await foo() for x in seq) for _ in seq]
+
+# At module level a generator expression with "await" is also allowed (no top-level-await),
+# except in its outermost iterable.
+(await foo() for x in [1])
+(x for x in await foo())  # E: "await" outside function  [top-level-await]
+
+async def good() -> None:
+    (await foo() for x in seq)
+    [await foo() for x in seq]
+
+[builtins fixtures/async_await.pyi]
+[typing fixtures/typing-async.pyi]
+
 [case testTypesCoroutineDecoratorUntyped]
 import types
 

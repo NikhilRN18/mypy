@@ -390,6 +390,11 @@ class SemanticAnalyzer(
     locals: list[SymbolTable | None]
     # Type of each scope (SCOPE_*, indexes match locals)
     scope_stack: list[int]
+    # For each entered function/comprehension scope (indexes match locals), whether it is a
+    # generator expression. An "await" inside a generator expression (other than in its
+    # outermost iterable) turns it into an async generator, so it is allowed even outside a
+    # coroutine. The same is not true for list/set/dict comprehensions, which are eager.
+    is_generator_expr_stack: list[bool]
     # Nested block depths of scopes
     block_depth: list[int]
     # TypeInfo of directly enclosing class (or None)
@@ -465,6 +470,7 @@ class SemanticAnalyzer(
         """
         self.locals = [None]
         self.scope_stack = [SCOPE_GLOBAL]
+        self.is_generator_expr_stack = []
         # Saved namespaces from previous iteration. Every top-level function/method body is
         # analyzed in several iterations until all names are resolved. We need to save
         # the local namespaces for the top level function and all nested functions between
@@ -6387,7 +6393,9 @@ class SemanticAnalyzer(
             ):
                 self.fail(message_registry.ASYNC_FOR_OUTSIDE_COROUTINE, expr, code=codes.SYNTAX)
 
-        expr.generator.accept(self)
+        # A list comprehension is eagerly evaluated, so its inner generator is not a
+        # standalone generator expression for the purposes of "await" handling.
+        self.analyze_generator_expr(expr.generator, is_generator_expr=False)
 
     def visit_set_comprehension(self, expr: SetComprehension) -> None:
         if any(expr.generator.is_async):
@@ -6398,7 +6406,9 @@ class SemanticAnalyzer(
             ):
                 self.fail(message_registry.ASYNC_FOR_OUTSIDE_COROUTINE, expr, code=codes.SYNTAX)
 
-        expr.generator.accept(self)
+        # A set comprehension is eagerly evaluated, so its inner generator is not a
+        # standalone generator expression for the purposes of "await" handling.
+        self.analyze_generator_expr(expr.generator, is_generator_expr=False)
 
     def visit_dictionary_comprehension(self, expr: DictionaryComprehension) -> None:
         if any(expr.is_async):
@@ -6409,14 +6419,19 @@ class SemanticAnalyzer(
             ):
                 self.fail(message_registry.ASYNC_FOR_OUTSIDE_COROUTINE, expr, code=codes.SYNTAX)
 
-        with self.enter(expr):
+        # A dict comprehension is eagerly evaluated, so it is not a generator expression for
+        # the purposes of "await" handling.
+        with self.enter(expr, is_generator_expr=False):
             self.analyze_comp_for(expr)
             expr.key.accept(self)
             expr.value.accept(self)
         self.analyze_comp_for_2(expr)
 
     def visit_generator_expr(self, expr: GeneratorExpr) -> None:
-        with self.enter(expr):
+        self.analyze_generator_expr(expr, is_generator_expr=True)
+
+    def analyze_generator_expr(self, expr: GeneratorExpr, *, is_generator_expr: bool) -> None:
+        with self.enter(expr, is_generator_expr=is_generator_expr):
             self.analyze_comp_for(expr)
             expr.left_expr.accept(self)
         self.analyze_comp_for_2(expr)
@@ -6480,7 +6495,12 @@ class SemanticAnalyzer(
             e.expr.accept(self)
 
     def visit_await_expr(self, expr: AwaitExpr) -> None:
-        if not self.is_func_scope() or not self.function_stack:
+        if any(self.is_generator_expr_stack):
+            # An "await" inside a generator expression (anywhere except its outermost
+            # iterable, which is analyzed in the enclosing scope) turns the generator
+            # expression into an async generator, so it is allowed even outside a coroutine.
+            pass
+        elif not self.is_func_scope() or not self.function_stack:
             # We check both because is_function_scope() returns True inside comprehensions.
             # This is not a blocker, because some environments (like ipython)
             # support top level awaits.
@@ -7434,13 +7454,17 @@ class SemanticAnalyzer(
 
     @contextmanager
     def enter(
-        self, function: FuncItem | GeneratorExpr | DictionaryComprehension
+        self,
+        function: FuncItem | GeneratorExpr | DictionaryComprehension,
+        *,
+        is_generator_expr: bool = False,
     ) -> Iterator[None]:
         """Enter a function, generator or comprehension scope."""
         names = self.saved_locals.setdefault(function, SymbolTable())
         self.locals.append(names)
         is_comprehension = isinstance(function, (GeneratorExpr, DictionaryComprehension))
         self.scope_stack.append(SCOPE_FUNC if not is_comprehension else SCOPE_COMPREHENSION)
+        self.is_generator_expr_stack.append(is_generator_expr)
         self.global_decls.append(set())
         self.nonlocal_decls.append(set())
         # -1 since entering block will increment this to 0.
@@ -7452,6 +7476,7 @@ class SemanticAnalyzer(
         finally:
             self.locals.pop()
             self.scope_stack.pop()
+            self.is_generator_expr_stack.pop()
             self.global_decls.pop()
             self.nonlocal_decls.pop()
             self.block_depth.pop()
